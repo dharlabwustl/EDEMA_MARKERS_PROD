@@ -99,7 +99,34 @@ def dicom_fallback(connection, scans, need_datetime, need_scanner):
     return values
 
 
-def session_values(connection, session_id, subject_labels):
+def count_nifti_files(connection, scans, session_id, connect):
+    count = 0
+    for scan in scans:
+        uri = f"{scan['URI']}/resources/NIFTI/files"
+        try:
+            files = result_rows(connection, uri, optional=True)
+        except XNATResponseError as error:
+            if error.status_code != 401 or connect is None:
+                raise
+            logging.info("Retrying NIfTI listing with fresh authentication for %s", uri)
+            # Keep login failures fatal. Only a repeated 401 on this listing
+            # means the count for this session has to be left unknown.
+            with connect() as retry_connection:
+                try:
+                    files = result_rows(retry_connection, uri, optional=True)
+                except XNATResponseError as retry_error:
+                    if retry_error.status_code != 401:
+                        raise
+                    logging.warning(
+                        "XNAT returned HTTP 401 twice for %s. NUMBER_NIFTIFILES is blank for %s.",
+                        uri, session_id,
+                    )
+                    return None
+        count += sum(".nii" in resource_file["Name"] for resource_file in files)
+    return count
+
+
+def session_values(connection, session_id, subject_labels, connect=None):
     uri = f"/data/experiments/{quote(session_id, safe='')}"
     item = first_item(connection, uri)
     fields = item["data_fields"]
@@ -137,11 +164,7 @@ def session_values(connection, session_id, subject_labels):
             logging.warning("Invalid acquisition date or time for session %s", session_id)
 
     counts = Counter(scan["type"] for scan in scans)
-    nifti_count = sum(
-        ".nii" in resource_file["Name"]
-        for scan in scans
-        for resource_file in result_rows(connection, f"{scan['URI']}/resources/NIFTI/files", optional=True)
-    )
+    nifti_count = count_nifti_files(connection, scans, session_id, connect)
     values = {
         "subject_id": subject_labels.get(str(fields.get("subject_ID"))),
         "acquisition_site_xml": fields.get("acquisition_site"),
@@ -176,7 +199,7 @@ def enrich_sessions(connection, sessions, subject_labels, connect, workers):
     logging.info("Processing %d CT sessions with %d worker(s)", total, active_workers)
     if active_workers <= 1:
         for completed, (index, session_id) in enumerate(sessions.items(), 1):
-            yield index, session_values(connection, session_id, subject_labels)
+            yield index, session_values(connection, session_id, subject_labels, connect)
             if completed % 25 == 0 or completed == total:
                 logging.info("Processed %d/%d CT sessions", completed, total)
         return
@@ -188,7 +211,7 @@ def enrich_sessions(connection, sessions, subject_labels, connect, workers):
             if not hasattr(worker, "connection"):
                 with connection_lock:
                     worker.connection = connections.enter_context(connect())
-            return session_values(worker.connection, session_id, subject_labels)
+            return session_values(worker.connection, session_id, subject_labels, connect)
 
         pending = {pool.submit(enrich, session_id): index for index, session_id in sessions.items()}
         try:
